@@ -1,0 +1,181 @@
+rules_version = '2';
+
+// =============================================================================
+// iPhoto — Firebase Cloud Firestore Security Rules 範本
+// =============================================================================
+//
+// 【使用步驟】
+// 1. 前往 Firebase Console → Authentication → Sign-in method，啟用「電子郵件/密碼」。
+// 2. 在 Authentication → Users 新增您的管理員帳號，並複製該帳號的 User UID。
+// 3. 將下方 `isAdmin()` 中的 `REPLACE_WITH_YOUR_ADMIN_UID` 替換為您的真實 Admin UID。
+//    （可選：若想進一步鎖定已驗證信箱，可在 isAdmin() 中取消註解 email 檢查）
+// 4. 複製全部內容貼至 Firebase Console → Firestore Database → Rules 並點擊 Publish。
+//
+// 【安全與零額外費用設計原則】
+// 1. 單一管理員驗證完全採用 Firebase Auth Token（UID + 非匿名登入），
+//    規則內不使用任何 get() / exists()，規則評估消耗 0 次額外 Firestore Read（$0）。
+// 2. 攝影作品集（iphotos_v1）開放公開唯讀，訪客無須匿名登入即可瀏覽，
+//    避免產生大量匿名帳號。
+// 3. 所有新增、修改、刪除僅限非匿名的指定管理員 UID，且 create 與 update 皆套用
+//    完整的資料型別、格式與長度驗證（Validator Pattern），防範 Update Bypass、
+//    XSS 惡意連結（javascript:/data:）與 1MB 文件塞爆攻擊（DoS）。
+// 4. 未明確列出的任何集合或子集合預設全面拒絕（Default Deny）。
+//
+// =============================================================================
+// Assumed Data Model（假設資料結構）
+// =============================================================================
+//
+// Collection: iphotos_v1 (公開攝影作品集：iphoto.html)
+// Access: Public Read / Admin Write
+// Fields (hasOnly):
+//   - url: string (required, http/https, 1..2048 chars)
+//   - thumbUrl: string (optional, empty or http/https, <= 2048 chars)
+//   - storagePath: string (optional, <= 512 chars, no '..')
+//   - thumbStoragePath: string (optional, <= 512 chars, no '..')
+//   - tags: list (optional, <= 50 items)
+//   - thoughts_shooting: string (optional, <= 5000 chars)
+//   - thoughts_viewing: string (optional, <= 5000 chars)
+//   - date: string (optional, <= 64 chars)
+//   - timestamp: number (required, > 0, immutable on update once valid)
+//   - exif: map (optional, <= 20 keys)
+//   - location: map (optional, <= 10 keys)
+//
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // Helper Functions（共用驗證函式）
+    // =========================================================================
+
+    // 檢查是否已通過 Firebase Authentication 驗證
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // 驗證是否為經 Firebase Email/Password（非匿名）登入的指定管理員
+    // ⚠️ 發佈前請務必將下方 'REPLACE_WITH_YOUR_ADMIN_UID' 替換為您在
+    // Firebase Console → Authentication → Users 看到的真實 Admin UID！
+    // 若想同時要求信箱驗證，可取消下方 email / email_verified 註解並填入管理員信箱。
+    function isAdmin() {
+      return isAuthenticated()
+        && request.auth.token.firebase.sign_in_provider != 'anonymous'
+        && request.auth.uid == 'REPLACE_WITH_YOUR_ADMIN_UID';
+        // && request.auth.token.email == 'your-admin@example.com'
+        // && request.auth.token.email_verified == true;
+    }
+
+    // 檢查文件是否包含所有必填欄位
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // 檢查文件是否僅包含允許的欄位（防止 Schema Pollution）
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // 驗證必要 URL（僅允許 http:// 或 https://，防止 javascript:/data: XSS）
+    function isValidUrl(val, maxLen) {
+      return val is string
+        && val.size() > 0
+        && val.size() <= maxLen
+        && val.matches('^https?://.*');
+    }
+
+    // 驗證選填 URL（不存在、空字串，或合法 http/https URL）
+    function isValidOptionalUrl(data, field, maxLen) {
+      return !(field in data)
+        || data[field] == ''
+        || isValidUrl(data[field], maxLen);
+    }
+
+    // 驗證選填字串（若存在須為 string 且不超過長度上限）
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data)
+        || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // 驗證選填 Storage 路徑（限制長度並禁止 '..' 路徑穿越）
+    function isValidOptionalStoragePath(data, field, maxLen) {
+      return !(field in data)
+        || (data[field] is string
+            && data[field].size() <= maxLen
+            && !data[field].matches('.*\\.\\..*'));
+    }
+
+    // 驗證選填陣列與元素數量上限
+    function isValidOptionalList(data, field, maxItems) {
+      return !(field in data)
+        || (data[field] is list && data[field].size() <= maxItems);
+    }
+
+    // 驗證選填 Map 與鍵值數量上限
+    function isValidOptionalMap(data, field, maxKeys) {
+      return !(field in data)
+        || (data[field] is map && data[field].size() <= maxKeys);
+    }
+
+    // 驗證相片 timestamp 在 update 時維持不可變（僅當舊文件缺少或為無效數值時允許修復為合法正數）
+    function isPhotoTimestampPreserved() {
+      return !('timestamp' in resource.data)
+        || !(resource.data.timestamp is number && resource.data.timestamp > 0)
+        || ('timestamp' in request.resource.data && request.resource.data.timestamp == resource.data.timestamp);
+    }
+
+    // =========================================================================
+    // Domain Validator（資料結構驗證器，create 與 update 共用）
+    // =========================================================================
+
+    function isValidPhoto(data) {
+      return hasOnlyAllowedFields(data, [
+          'url',
+          'thumbUrl',
+          'storagePath',
+          'thumbStoragePath',
+          'tags',
+          'thoughts_shooting',
+          'thoughts_viewing',
+          'date',
+          'timestamp',
+          'exif',
+          'location'
+        ])
+        && hasRequiredFields(data, ['url', 'timestamp'])
+        && isValidUrl(data.url, 2048)
+        && isValidOptionalUrl(data, 'thumbUrl', 2048)
+        && isValidOptionalStoragePath(data, 'storagePath', 512)
+        && isValidOptionalStoragePath(data, 'thumbStoragePath', 512)
+        && isValidOptionalList(data, 'tags', 50)
+        && isValidOptionalString(data, 'thoughts_shooting', 5000)
+        && isValidOptionalString(data, 'thoughts_viewing', 5000)
+        && isValidOptionalString(data, 'date', 64)
+        && data.timestamp is number && data.timestamp > 0
+        && isValidOptionalMap(data, 'exif', 20)
+        && isValidOptionalMap(data, 'location', 10);
+    }
+
+    // =========================================================================
+    // Collection Rules（集合存取規則）
+    // =========================================================================
+
+    // 【公開唯讀 / 僅管理員寫入】iPhoto 攝影作品集（iphotos_v1）
+    // 開放公開讀取，無須匿名登入；僅允許管理員建立、更新（維持 timestamp 不可變）與刪除
+    match /iphotos_v1/{photoId} {
+      allow read: if true;
+      allow create: if isAdmin() && isValidPhoto(request.resource.data);
+      allow update: if isAdmin()
+        && isValidPhoto(request.resource.data)
+        && isPhotoTimestampPreserved();
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // Default Deny（預設全面拒絕所有未明確定義的集合與子集合）
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

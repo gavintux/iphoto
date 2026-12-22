@@ -1,0 +1,67 @@
+rules_version = '2';
+
+// =============================================================================
+// iPhoto — Firebase Cloud Storage Security Rules 範本
+// =============================================================================
+//
+// 【使用步驟】
+// 1. 前往 Firebase Console → Authentication → Sign-in method，啟用「電子郵件/密碼」。
+// 2. 在 Authentication → Users 新增您的管理員帳號，並複製該帳號的 User UID。
+// 3. 將下方 `REPLACE_WITH_YOUR_ADMIN_UID` 替換為您的真實 Admin UID。
+// 4. 複製全部內容貼至 Firebase Console → Storage → Rules 並點擊 Publish。
+//
+// 【安全設計原則】
+// - 僅開放已知圖片網址的單檔讀取（allow get），禁止訪客列舉整個目錄（allow list）。
+// - 所有上傳、覆寫、刪除僅限非匿名的指定管理員 UID。
+// - 嚴格限制點陣圖片 MIME Type，排除 `image/svg+xml` 防止 Stored XSS。
+// - 針對縮圖（2 MB）與主圖（25 MB）設定檔案大小上限，防止空間與流量濫用。
+// - 未定義路徑預設全面拒絕（Default Deny）。
+// =============================================================================
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous'
+        && request.auth.uid == 'REPLACE_WITH_YOUR_ADMIN_UID';
+    }
+
+    function isValidImage(maxBytes) {
+      return request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= maxBytes
+        && request.resource.contentType != null
+        && request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif|avif|heic|heif)');
+    }
+
+    function isValidFileName(fileName) {
+      return fileName.size() > 0 && fileName.size() <= 200;
+    }
+
+    // 1. 自動產生的輕量縮圖（480px WebP/JPEG，上限 2 MB）
+    match /photos/thumbs/{fileName} {
+      allow get: if true;
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidFileName(fileName)
+        && isValidImage(2 * 1024 * 1024);
+      allow delete: if isAdmin();
+    }
+
+    // 2. 主圖（壓縮後通常 < 1 MB，原圖上限 25 MB）
+    match /photos/{fileName} {
+      allow get: if true;
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidFileName(fileName)
+        && isValidImage(25 * 1024 * 1024);
+      allow delete: if isAdmin();
+    }
+
+    // 3. 預設全面拒絕所有其他路徑
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
